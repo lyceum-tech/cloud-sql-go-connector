@@ -327,3 +327,112 @@ func TestDialerPQCOptOutWithGODEBUG(t *testing.T) {
 		assertTLSHandshakeAndExchange(t, d, inst, clientCurves, serverStates, true, tls.X25519MLKEM768)
 	})
 }
+
+func TestDialerPQCRequiredWithTLSConfigFunc(t *testing.T) {
+	requirePQC := WithTLSConfigFunc(func(c *tls.Config) {
+		c.MinVersion = tls.VersionTLS13
+		c.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768}
+	})
+
+	newDialer := func(t *testing.T, inst mock.FakeCSQLInstance, serverStates chan tls.ConnectionState, serverOpts ...mock.ServerProxyOption) *Dialer {
+		serverOpts = append(serverOpts,
+			mock.WithServerConnectionStateHook(func(st tls.ConnectionState) {
+				select {
+				case serverStates <- st:
+				default:
+				}
+			}),
+		)
+		d := setupDialer(t, setupConfig{
+			testInstance: inst,
+			reqs: []*mock.Request{
+				mock.InstanceGetSuccess(inst, 1),
+				mock.CreateEphemeralSuccess(inst, 1),
+			},
+			dialerOptions: []Option{
+				WithTokenSource(mock.EmptyTokenSource{}),
+				WithRefreshTimeout(time.Minute),
+				requirePQC,
+			},
+			serverProxyOptions: serverOpts,
+		})
+		t.Cleanup(func() { _ = d.Close() })
+		return d
+	}
+
+	t.Run("negotiates X25519MLKEM768 with a post-quantum capable server", func(t *testing.T) {
+		inst := mock.NewFakeCSQLInstance("my-project", "my-region", "my-instance")
+		clientCurves := make(chan []tls.CurveID, 1)
+		serverStates := make(chan tls.ConnectionState, 1)
+		d := newDialer(t, inst, serverStates,
+			mock.WithServerCurvePreferences(tls.X25519MLKEM768, tls.X25519, tls.CurveP256),
+			mock.WithServerClientHelloHook(func(chi *tls.ClientHelloInfo) {
+				select {
+				case clientCurves <- slices.Clone(chi.SupportedCurves):
+				default:
+				}
+			}),
+		)
+
+		conn, err := d.Dial(context.Background(), inst.String())
+		if err != nil {
+			t.Fatalf("expected Dial to succeed, got error: %v", err)
+		}
+		defer func() { _ = conn.Close() }()
+
+		st := unwrapTLSConn(t, conn).ConnectionState()
+		if st.Version != tls.VersionTLS13 {
+			t.Fatalf("client TLS version: want = 0x%04x (TLS 1.3), got = 0x%04x", tls.VersionTLS13, st.Version)
+		}
+		if st.CurveID != tls.X25519MLKEM768 {
+			t.Fatalf("client negotiated CurveID: want = %v, got = %v", tls.X25519MLKEM768, st.CurveID)
+		}
+
+		if _, err := conn.Write([]byte("hello world")); err != nil {
+			t.Fatalf("expected Write to succeed, got error: %v", err)
+		}
+		data, err := io.ReadAll(conn)
+		if err != nil {
+			t.Fatalf("expected ReadAll to succeed, got error: %v", err)
+		}
+		if want := "my-instance"; string(data) != want {
+			t.Fatalf("unexpected response payload: want = %q, got = %q", want, string(data))
+		}
+
+		select {
+		case got := <-clientCurves:
+			if want := []tls.CurveID{tls.X25519MLKEM768}; !slices.Equal(got, want) {
+				t.Fatalf("ClientHello SupportedCurves: want = %v, got = %v", want, got)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for server ClientHello SupportedCurves")
+		}
+		select {
+		case serverState := <-serverStates:
+			if serverState.CurveID != tls.X25519MLKEM768 {
+				t.Fatalf("server negotiated CurveID: want = %v, got = %v", tls.X25519MLKEM768, serverState.CurveID)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for server TLS ConnectionState")
+		}
+	})
+
+	t.Run("fails against a server offering only classical curves", func(t *testing.T) {
+		inst := mock.NewFakeCSQLInstance("my-project", "my-region", "my-instance")
+		serverStates := make(chan tls.ConnectionState, 1)
+		d := newDialer(t, inst, serverStates,
+			mock.WithServerCurvePreferences(tls.X25519, tls.CurveP256),
+		)
+
+		conn, err := d.Dial(context.Background(), inst.String())
+		if err == nil {
+			_ = conn.Close()
+			t.Fatal("expected Dial to fail, but it succeeded")
+		}
+		select {
+		case st := <-serverStates:
+			t.Fatalf("expected no completed server handshake, got CurveID %v", st.CurveID)
+		default:
+		}
+	})
+}

@@ -230,6 +230,10 @@ type Dialer struct {
 	// network. By default, it is golang.org/x/net/proxy#Dial.
 	dialFunc func(cxt context.Context, network, addr string) (net.Conn, error)
 
+	// tlsConfigFunc, when set, adjusts the TLS config of each connection to
+	// an instance before the handshake.
+	tlsConfigFunc func(*tls.Config)
+
 	// iamTokenProvider supplies the OAuth2 token used for IAM DB Authn.
 	iamTokenProvider auth.TokenProvider
 
@@ -493,6 +497,7 @@ func NewDialer(ctx context.Context, opts ...Option) (*Dialer, error) {
 		iamTokenProvider:                cfg.iamLoginTokenProvider,
 		metricRecorders:                 map[metricRecorderKey]tel.MetricRecorder{},
 		dialFunc:                        cfg.dialFunc,
+		tlsConfigFunc:                   cfg.tlsConfigFunc,
 		dnsResolver:                     cfg.dnsResolver,
 		resolver:                        r,
 		failoverPeriod:                  cfg.failoverPeriod,
@@ -1193,7 +1198,11 @@ func (d *Dialer) connect(ctx context.Context, cn instance.ConnName, ci cloudsql.
 		}
 	}
 
-	tlsConn := tls.Client(conn, ci.TLSConfig())
+	tlsCfg := ci.TLSConfig()
+	if d.tlsConfigFunc != nil {
+		d.tlsConfigFunc(tlsCfg)
+	}
+	tlsConn := tls.Client(conn, tlsCfg)
 	err = tlsConn.HandshakeContext(ctx)
 	if err != nil {
 		_ = tlsConn.Close() // best effort close attempt

@@ -17,6 +17,7 @@ package cloudsqlconn
 import (
 	"context"
 	"crypto/rsa"
+	"crypto/tls"
 	"fmt"
 	"net"
 	"net/http"
@@ -53,6 +54,7 @@ type dialerConfig struct {
 	credentialsJSON       []byte
 	dialOpts              []DialOption
 	dialFunc              func(ctx context.Context, network, addr string) (net.Conn, error)
+	tlsConfigFunc         func(*tls.Config)
 	refreshTimeout        time.Duration
 	useIAMAuthN           bool
 	logger                debug.ContextLogger
@@ -432,6 +434,21 @@ func WithQuotaProject(p string) Option {
 func WithDialFunc(dial func(ctx context.Context, network, addr string) (net.Conn, error)) Option {
 	return func(d *dialerConfig) {
 		d.dialFunc = dial
+	}
+}
+
+// WithTLSConfigFunc configures a function that adjusts the tls.Config the
+// Dialer uses for its connections to Cloud SQL instances. The function is
+// called with a new config for each connection, before the TLS handshake.
+// It is meant for tightening the TLS parameters, for example restricting
+// CurvePreferences to post-quantum key exchanges or raising MinVersion.
+//
+// The function must not change Certificates, RootCAs, ServerName,
+// InsecureSkipVerify or VerifyPeerCertificate: the Dialer's own verification
+// of the instance's server certificate depends on them.
+func WithTLSConfigFunc(f func(*tls.Config)) Option {
+	return func(d *dialerConfig) {
+		d.tlsConfigFunc = f
 	}
 }
 
